@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Flappy Dude</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#000; touch-action:manipulation; }
+  canvas { display:block; position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); image-rendering:pixelated; image-rendering:crisp-edges; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function(){
+'use strict';
+
+// ── Canvas: fixed 288×512 logical resolution, scaled up to fit screen ─────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const LW = 288, LH = 512;
+canvas.width  = LW;
+canvas.height = LH;
+
+
+// ── roundRect polyfill for older Safari ──────────────────────────────────────
+if(!CanvasRenderingContext2D.prototype.roundRect){
+  CanvasRenderingContext2D.prototype.roundRect=function(x,y,w,h,r){
+    this.moveTo(x+r,y);
+    this.lineTo(x+w-r,y); this.quadraticCurveTo(x+w,y,x+w,y+r);
+    this.lineTo(x+w,y+h-r); this.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+    this.lineTo(x+r,y+h); this.quadraticCurveTo(x,y+h,x,y+h-r);
+    this.lineTo(x,y+r); this.quadraticCurveTo(x,y,x+r,y);
+    this.closePath(); return this;
+  };
+}
+function resize(){
+  const scale = Math.min(window.innerWidth/LW, window.innerHeight/LH);
+  canvas.style.width  = Math.floor(LW*scale)+'px';
+  canvas.style.height = Math.floor(LH*scale)+'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Pixel font (0-9 and some chars) drawn with canvas rects ──────────────────
+// We'll use a bitmapped approach: each digit is 3×5 on a 1px grid
+const DIGITS = {
+  '0':[[1,1,1],[1,0,1],[1,0,1],[1,0,1],[1,1,1]],
+  '1':[[0,1,0],[1,1,0],[0,1,0],[0,1,0],[1,1,1]],
+  '2':[[1,1,1],[0,0,1],[1,1,1],[1,0,0],[1,1,1]],
+  '3':[[1,1,1],[0,0,1],[0,1,1],[0,0,1],[1,1,1]],
+  '4':[[1,0,1],[1,0,1],[1,1,1],[0,0,1],[0,0,1]],
+  '5':[[1,1,1],[1,0,0],[1,1,1],[0,0,1],[1,1,1]],
+  '6':[[1,1,1],[1,0,0],[1,1,1],[1,0,1],[1,1,1]],
+  '7':[[1,1,1],[0,0,1],[0,1,0],[0,1,0],[0,1,0]],
+  '8':[[1,1,1],[1,0,1],[1,1,1],[1,0,1],[1,1,1]],
+  '9':[[1,1,1],[1,0,1],[1,1,1],[0,0,1],[1,1,1]],
+};
+
+function drawDigit(ch, x, y, scale, color, shadow){
+  const d = DIGITS[ch]; if(!d) return;
+  const s = scale||4;
+  for(let r=0;r<5;r++) for(let c=0;c<3;c++){
+    if(!d[r][c]) continue;
+    if(shadow){ ctx.fillStyle=shadow; ctx.fillRect(x+c*s+s*0.25,y+r*s+s*0.25,s,s); }
+    ctx.fillStyle=color||'#fff';
+    ctx.fillRect(x+c*s, y+r*s, s, s);
+  }
+}
+
+function drawNumber(n, cx, y, scale, color, shadow){
+  const s=String(Math.max(0,Math.floor(n)));
+  const cw=(3*(scale||4))+(scale||4); // char width + gap
+  const total=s.length*cw-(scale||4);
+  let x=Math.floor(cx-total/2);
+  for(const ch of s){ drawDigit(ch,x,y,scale,color,shadow); x+=cw; }
+}
+
+// ── Audio ─────────────────────────────────────────────────────────────────────
+let AC=null, audioUnlocked=false;
+function ac(){ if(!AC) AC=new(window.AudioContext||window.webkitAudioContext)(); if(AC.state==='suspended') AC.resume(); return AC; }
+
+function unlockAudio(){
+  if(audioUnlocked) return;
+  try{
+    const a=ac();
+    const buf=a.createBuffer(1,1,22050);
+    const src=a.createBufferSource();
+    src.buffer=buf; src.connect(a.destination); src.start(0);
+    audioUnlocked=true;
+  }catch(e){}
+}
+
+function beep(freq,dur,type,vol){
+  try{ const a=ac(),o=a.createOscillator(),g=a.createGain(),n=a.currentTime;
+    o.type=type||'square'; o.frequency.value=freq;
+    g.gain.setValueAtTime(vol||0.15,n);
+    g.gain.exponentialRampToValueAtTime(0.0001,n+dur);
+    o.connect(g);g.connect(a.destination);o.start(n);o.stop(n+dur+0.01);
+  }catch(e){}
+}
+
+function sfxFlap(){
+  // OG flappy: short rising blip
+  try{ const a=ac(),o=a.createOscillator(),g=a.createGain(),n=a.currentTime;
+    o.type='sine'; o.frequency.setValueAtTime(380,n); o.frequency.exponentialRampToValueAtTime(520,n+0.08);
+    g.gain.setValueAtTime(0.18,n); g.gain.exponentialRampToValueAtTime(0.0001,n+0.09);
+    o.connect(g);g.connect(a.destination);o.start(n);o.stop(n+0.1);
+  }catch(e){}
+}
+function sfxScore(){
+  try{ const a=ac(),n=a.currentTime;
+    [523,659,784].forEach((f,i)=>{
+      const o=a.createOscillator(),g=a.createGain();
+      o.type='square'; o.frequency.value=f;
+      g.gain.setValueAtTime(0.12,n+i*0.06); g.gain.exponentialRampToValueAtTime(0.0001,n+i*0.06+0.07);
+      o.connect(g);g.connect(a.destination);o.start(n+i*0.06);o.stop(n+i*0.06+0.08);
+    });
+  }catch(e){}
+}
+function sfxHit(){
+  try{ const a=ac(),o=a.createOscillator(),g=a.createGain(),n=a.currentTime;
+    o.type='sawtooth'; o.frequency.setValueAtTime(440,n); o.frequency.exponentialRampToValueAtTime(60,n+0.35);
+    g.gain.setValueAtTime(0.25,n); g.gain.exponentialRampToValueAtTime(0.0001,n+0.4);
+    o.connect(g);g.connect(a.destination);o.start(n);o.stop(n+0.4);
+  }catch(e){}
+}
+function sfxDie(){
+  try{ const a=ac(),o=a.createOscillator(),g=a.createGain(),n=a.currentTime;
+    o.type='square'; o.frequency.setValueAtTime(220,n); o.frequency.exponentialRampToValueAtTime(110,n+0.3);
+    g.gain.setValueAtTime(0.2,n); g.gain.exponentialRampToValueAtTime(0.0001,n+0.35);
+    o.connect(g);g.connect(a.destination);o.start(n);o.stop(n+0.35);
+  }catch(e){}
+}
+
+// ── Constants (all in logical 288×512 space) ──────────────────────────────────
+const GROUND_Y   = 400;   // y where ground starts
+const GROUND_H   = LH - GROUND_Y;
+const PIPE_W     = 52;
+const GAP        = 120;   // gap between pipes (original ~120px at 512h)
+const PIPE_SPEED = 2.0;   // px per frame at 60fps
+const GRAVITY    = 0.35;  // px/frame² — original ~0.35
+const FLAP_VEL   = -6.5;  // px/frame  — original ~-6.5
+const PIPE_DIST  = 160;   // px between pipe centres
+
+// ── State ─────────────────────────────────────────────────────────────────────
+// state: 'title' | 'getready' | 'playing' | 'dying' | 'dead'
+let state, vy, birdY, score, best, pipes, nextPipeX;
+let flashFrames, deadFrames, groundX, bgX;
+let wingFrame, wingTimer; // wing animation
+
+best = parseInt(localStorage.getItem('fb_bird_best')||'0',10);
+
+function reset(){
+  state='title'; vy=0; birdY=LH*0.45; score=0; pipes=[];
+  nextPipeX=LW+PIPE_W; flashFrames=0; deadFrames=0;
+  groundX=0; bgX=0; wingFrame=0; wingTimer=0;
+}
+reset();
+
+// ── Dude sprite — the guy from the photo ─────────────────────────────────────
+// wing param reused as "arm flail frame" (0=neutral,1=up,2=down)
+function drawMonkey(x, y, angle, wing){
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+
+  const o=(c,fn)=>{ ctx.beginPath(); fn(); ctx.fillStyle=c; ctx.fill(); };
+  const sk=(c,w,fn)=>{ ctx.beginPath(); fn(); ctx.strokeStyle=c; ctx.lineWidth=w; ctx.stroke(); };
+
+  // ── arm / flail (behind body) ─────────────────────────────────────────────
+  const armY = wing===1 ? -10 : wing===2 ? 8 : 0;
+  // left arm
+  o('#d4845a', ()=>{
+    ctx.ellipse(-14, armY+6, 5, 9, -0.3, 0, Math.PI*2);
+  });
+  // right arm
+  o('#d4845a', ()=>{
+    ctx.ellipse(14, armY+6, 5, 9, 0.3, 0, Math.PI*2);
+  });
+
+  // ── plaid shirt body ──────────────────────────────────────────────────────
+  // shirt base (teal/blue plaid vibe)
+  o('#5b8fa8', ()=>{ ctx.roundRect(-13, 8, 26, 20, 4); });
+  // plaid lines horizontal
+  ['#3a6e86','#7db8cc'].forEach((c,i)=>{
+    o(c, ()=>{ ctx.fillRect(-13, 12+i*6, 26, 2); });
+  });
+  // plaid lines vertical
+  ['#c87050','#4a7a94'].forEach((c,i)=>{
+    o(c, ()=>{ ctx.fillRect(-7+i*8, 8, 2, 20); });
+  });
+  // shirt collar
+  o('#e8d5b0', ()=>{
+    ctx.moveTo(-4,8); ctx.lineTo(0,14); ctx.lineTo(4,8); ctx.closePath();
+  });
+  // shirt outline
+  sk('#2a4a5a', 1, ()=>{ ctx.roundRect(-13,8,26,20,4); });
+
+  // ── neck ─────────────────────────────────────────────────────────────────
+  o('#d4845a', ()=>ctx.fillRect(-4, 2, 8, 8));
+
+  // ── head ─────────────────────────────────────────────────────────────────
+  // head shape — slightly wide oval
+  o('#d4845a', ()=>ctx.ellipse(0, -8, 14, 16, 0, 0, Math.PI*2));
+  sk('#a85c30', 1, ()=>ctx.ellipse(0, -8, 14, 16, 0, 0, Math.PI*2));
+
+  // ── beard ─────────────────────────────────────────────────────────────────
+  o('#8b5e2a', ()=>{
+    ctx.ellipse(0, 2, 11, 7, 0, 0, Math.PI*2);
+  });
+  // beard texture streaks
+  [[-6,0],[-3,-1],[0,1],[3,-1],[6,0]].forEach(([bx,by2])=>{
+    sk('#6b4418', 0.8, ()=>{ ctx.moveTo(bx, by2-2); ctx.lineTo(bx+0.5, by2+5); });
+  });
+  // upper lip / mustache
+  o('#7a5020', ()=>{ ctx.ellipse(0, -3, 6, 2.5, 0, 0, Math.PI*2); });
+
+  // ── ears ──────────────────────────────────────────────────────────────────
+  o('#c07040', ()=>ctx.ellipse(-14, -8, 4, 5, 0, 0, Math.PI*2));
+  o('#c07040', ()=>ctx.ellipse(14, -8, 4, 5, 0, 0, Math.PI*2));
+  // inner ear
+  o('#a85c30', ()=>ctx.ellipse(-14,-8,2,3,0,0,Math.PI*2));
+  o('#a85c30', ()=>ctx.ellipse(14,-8,2,3,0,0,Math.PI*2));
+
+  // ── spiky hair ────────────────────────────────────────────────────────────
+  const hairC = '#8b6020';
+  // hair base cap
+  o(hairC, ()=>{ ctx.ellipse(0,-22,13,8,0,0,Math.PI*2); });
+  // spikes
+  [[-11,-18,-14,-30],[-6,-23,-7,-36],[0,-24,1,-38],[6,-23,8,-36],
+   [11,-18,14,-30],[13,-14,18,-24],[-13,-14,-18,-24]].forEach(([x1,y1,x2,y2])=>{
+    o(hairC, ()=>{
+      ctx.moveTo(x1-3,y1); ctx.lineTo(x2,y2); ctx.lineTo(x1+3,y1); ctx.closePath();
+    });
+  });
+  // side hair coverage
+  o(hairC, ()=>ctx.ellipse(-11,-16,5,7,0.3,0,Math.PI*2));
+  o(hairC, ()=>ctx.ellipse(11,-16,5,7,-0.3,0,Math.PI*2));
+
+  // ── sunglasses ────────────────────────────────────────────────────────────
+  // left lens
+  o('rgba(80,60,110,0.82)', ()=>{ ctx.roundRect(-13,-14,11,8,2); });
+  // right lens
+  o('rgba(80,60,110,0.82)', ()=>{ ctx.roundRect(2,-14,11,8,2); });
+  // frames — blue-grey
+  sk('#7090b0', 1.5, ()=>{ ctx.roundRect(-13,-14,11,8,2); });
+  sk('#7090b0', 1.5, ()=>{ ctx.roundRect(2,-14,11,8,2); });
+  // bridge
+  sk('#7090b0', 1.5, ()=>{ ctx.moveTo(-2,-11); ctx.lineTo(2,-11); });
+  // temples (arms of glasses going to ears)
+  sk('#7090b0', 1.2, ()=>{ ctx.moveTo(-13,-11); ctx.lineTo(-16,-10); });
+  sk('#7090b0', 1.2, ()=>{ ctx.moveTo(13,-11); ctx.lineTo(16,-10); });
+  // lens glint
+  o('rgba(255,255,255,0.18)', ()=>{
+    ctx.moveTo(-12,-13); ctx.lineTo(-8,-13); ctx.lineTo(-10,-9); ctx.closePath();
+  });
+  o('rgba(255,255,255,0.18)', ()=>{
+    ctx.moveTo(3,-13); ctx.lineTo(7,-13); ctx.lineTo(5,-9); ctx.closePath();
+  });
+
+  // ── nose ─────────────────────────────────────────────────────────────────
+  o('#c07040', ()=>ctx.ellipse(0,-5,2.5,3,0,0,Math.PI*2));
+  sk('#a85a28', 0.8, ()=>{
+    ctx.moveTo(-2,-4); ctx.quadraticCurveTo(0,-2,2,-4);
+  });
+
+  ctx.restore();
+}
+
+// ── Pipe drawing ──────────────────────────────────────────────────────────────
+function drawPipe(x, topH){
+  const CAP_W=PIPE_W+8, CAP_H=26, px=x-PIPE_W/2;
+
+  // top pipe body
+  ctx.fillStyle='#5aad2e'; ctx.fillRect(px,0,PIPE_W,topH-CAP_H);
+  // top pipe body darker stripe
+  ctx.fillStyle='#4a9422'; ctx.fillRect(px,0,8,topH-CAP_H);
+  ctx.fillStyle='#72c940'; ctx.fillRect(px+PIPE_W-8,0,8,topH-CAP_H);
+  // top cap
+  ctx.fillStyle='#4a9422'; ctx.fillRect(x-CAP_W/2,topH-CAP_H,CAP_W,CAP_H);
+  ctx.fillStyle='#5aad2e'; ctx.fillRect(x-CAP_W/2,topH-CAP_H,CAP_W,5);
+  ctx.fillStyle='#3a7d18'; ctx.fillRect(x-CAP_W/2,topH-4,CAP_W,4);
+
+  // bottom pipe
+  const by=topH+GAP;
+  ctx.fillStyle='#5aad2e'; ctx.fillRect(px,by+CAP_H,PIPE_W,LH);
+  ctx.fillStyle='#4a9422'; ctx.fillRect(px,by+CAP_H,8,LH);
+  ctx.fillStyle='#72c940'; ctx.fillRect(px+PIPE_W-8,by+CAP_H,8,LH);
+  // bottom cap
+  ctx.fillStyle='#4a9422'; ctx.fillRect(x-CAP_W/2,by,CAP_W,CAP_H);
+  ctx.fillStyle='#5aad2e'; ctx.fillRect(x-CAP_W/2,by,CAP_W,5);
+  ctx.fillStyle='#3a7d18'; ctx.fillRect(x-CAP_W/2,by+CAP_H-4,CAP_W,4);
+
+  // pipe outlines
+  ctx.strokeStyle='#3a7d18'; ctx.lineWidth=1;
+  ctx.strokeRect(px,0,PIPE_W,topH-CAP_H);
+  ctx.strokeRect(x-CAP_W/2,topH-CAP_H,CAP_W,CAP_H);
+  ctx.strokeRect(px,by+CAP_H,PIPE_W,LH-by-CAP_H);
+  ctx.strokeRect(x-CAP_W/2,by,CAP_W,CAP_H);
+}
+
+// ── Background ────────────────────────────────────────────────────────────────
+// Exactly 2 clouds and a city silhouette like the OG
+function drawBg(){
+  // sky — OG flat color
+  ctx.fillStyle='#4ec0ca';
+  ctx.fillRect(0,0,LW,GROUND_Y);
+
+  // clouds (simple blocky pixel clouds, parallax)
+  const cx = (bgX*0.3)%LW;
+  drawCloud(LW-cx+20, 60);
+  drawCloud(LW-cx+160, 100);
+  drawCloud((LW*1.5-cx)%LW+20, 75);
+
+  // city silhouette strip (OG has a city on horizon)
+  const bx = (bgX*0.5)%LW;
+  ctx.fillStyle='#c9e8f0';
+  // tiled building strip
+  for(let i=-1;i<3;i++){
+    const boff = i*LW - bx;
+    // buildings
+    [[0,30,18,40],[20,20,14,50],[36,35,20,35],[58,15,12,55],[72,28,16,42],
+     [90,22,20,48],[112,38,16,32],[130,18,18,52],[150,30,14,40],[166,25,18,45],
+     [186,12,16,58],[204,32,20,38],[226,20,14,50],[242,28,18,42],[262,35,20,35]]
+    .forEach(([bx2,h,w,full])=>{
+      ctx.fillRect(boff+bx2, GROUND_Y-full, w, full);
+    });
+  }
+}
+
+function drawCloud(x,y){
+  ctx.fillStyle='#fff';
+  // OG pixel cloud shape: chunky 3-bump cloud
+  ctx.fillRect(x,    y+8,  32, 12);
+  ctx.fillRect(x+4,  y+4,  24, 8);
+  ctx.fillRect(x+8,  y,    16, 8);
+  // inner highlight
+  ctx.fillStyle='#e8f4f8';
+  ctx.fillRect(x+4,  y+4,  8, 4);
+}
+
+// ── Ground ────────────────────────────────────────────────────────────────────
+function drawGround(){
+  // OG: tan/yellow strip then brown
+  const gx = Math.floor(groundX);
+  ctx.fillStyle='#ded895';
+  ctx.fillRect(0, GROUND_Y, LW, 16);
+  // scrolling grass texture dashes
+  ctx.fillStyle='#c8c653';
+  for(let i=0;i<6;i++){
+    const x2=((i*48 - gx%48)+LW*2)%LW;
+    ctx.fillRect(x2, GROUND_Y+2, 28, 5);
+  }
+  // brown dirt
+  ctx.fillStyle='#d4a94a';
+  ctx.fillRect(0, GROUND_Y+16, LW, GROUND_H-16);
+  // top line
+  ctx.fillStyle='#b89a2a';
+  ctx.fillRect(0, GROUND_Y, LW, 3);
+}
+
+// ── Collision ─────────────────────────────────────────────────────────────────
+function collides(pipe){
+  const bx=LW*0.3, by=birdY, br=13;
+  const px=pipe.x-PIPE_W/2-2, pw=PIPE_W+4;
+  // vs top pipe
+  const inX = bx+br > px && bx-br < px+pw;
+  if(inX && by-br < pipe.topH) return true;
+  if(inX && by+br > pipe.topH+GAP) return true;
+  return false;
+}
+
+// ── UI panels ─────────────────────────────────────────────────────────────────
+function drawPanel(label, y, w, h){
+  // OG panel: white rounded box with drop shadow
+  const x=(LW-w)/2;
+  ctx.fillStyle='rgba(0,0,0,0.25)';
+  ctx.fillRect(x+3,y+3,w,h);
+  ctx.fillStyle='#f5e6c8';
+  ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle='#c8a050'; ctx.lineWidth=2;
+  ctx.strokeRect(x,y,w,h);
+  // inner border
+  ctx.strokeStyle='#fff'; ctx.lineWidth=1;
+  ctx.strokeRect(x+3,y+3,w-6,h-6);
+}
+
+function drawGetReady(){
+  // "GET READY!" text
+  ctx.fillStyle='#fff';
+  ctx.font='bold 22px Arial Black, sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.strokeStyle='#e8a000'; ctx.lineWidth=4;
+  ctx.strokeText('GET READY!', LW/2, LH*0.28);
+  ctx.fillText('GET READY!', LW/2, LH*0.28);
+
+  // tap instruction
+  ctx.font='13px Arial, sans-serif';
+  ctx.strokeStyle='#b07000'; ctx.lineWidth=3;
+  ctx.strokeText('TAP TO FLAP!', LW/2, LH*0.37);
+  ctx.fillStyle='#fff';
+  ctx.fillText('TAP TO FLAP!', LW/2, LH*0.37);
+}
+
+function drawTitle(){
+  // "FLAPPY" title
+  ctx.font='bold 36px Arial Black, sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.strokeStyle='#b07000'; ctx.lineWidth=5;
+  ctx.strokeText('FLAPPY', LW/2, LH*0.22);
+  ctx.fillStyle='#f5d300';
+  ctx.fillText('FLAPPY', LW/2, LH*0.22);
+
+  ctx.font='bold 28px Arial Black, sans-serif';
+  ctx.strokeStyle='#b07000'; ctx.lineWidth=4;
+  ctx.strokeText('DUDE', LW/2, LH*0.30);
+  ctx.fillStyle='#fff';
+  ctx.fillText('DUDE', LW/2, LH*0.30);
+
+  // tap hint
+  ctx.font='13px Arial, sans-serif';
+  ctx.fillStyle='rgba(255,255,255,0.9)';
+  ctx.strokeStyle='#555'; ctx.lineWidth=2;
+  const hint = 'TAP TO START';
+  ctx.strokeText(hint, LW/2, LH*0.65);
+  ctx.fillText(hint, LW/2, LH*0.65);
+}
+
+function drawGameOver(){
+  // game over panel
+  drawPanel('', LH*0.25, 220, 170);
+
+  ctx.font='bold 28px Arial Black, sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.strokeStyle='#c05000'; ctx.lineWidth=4;
+  ctx.strokeText('GAME OVER', LW/2, LH*0.31);
+  ctx.fillStyle='#f5d300';
+  ctx.fillText('GAME OVER', LW/2, LH*0.31);
+
+  // score line
+  ctx.font='bold 18px Arial, sans-serif';
+  ctx.fillStyle='#7a5030'; ctx.strokeStyle='#c8a050'; ctx.lineWidth=2;
+  ctx.strokeText('SCORE', LW/2-50, LH*0.38);
+  ctx.fillText('SCORE', LW/2-50, LH*0.38);
+  ctx.fillStyle='#2a1a08';
+  ctx.fillText(score, LW/2+50, LH*0.38);
+
+  // best line
+  ctx.fillStyle='#7a5030'; ctx.strokeStyle='#c8a050';
+  ctx.strokeText('BEST', LW/2-50, LH*0.44);
+  ctx.fillText('BEST', LW/2-50, LH*0.44);
+  ctx.fillStyle='#2a1a08';
+  ctx.fillText(best, LW/2+50, LH*0.44);
+
+  // new best badge
+  if(score>0 && score>=best){
+    ctx.fillStyle='#f5d300';
+    ctx.font='bold 11px Arial, sans-serif';
+    ctx.fillText('🏅 NEW BEST!', LW/2+34, LH*0.41);
+  }
+
+  // play again button
+  const bw=140, bh=36, bx=(LW-bw)/2, by2=LH*0.52;
+  ctx.fillStyle='rgba(0,0,0,0.2)'; ctx.fillRect(bx+3,by2+3,bw,bh);
+  ctx.fillStyle='#5aad2e'; ctx.fillRect(bx,by2,bw,bh);
+  ctx.fillStyle='#72c940'; ctx.fillRect(bx,by2,bw,6);
+  ctx.fillStyle='#3a7d18'; ctx.fillRect(bx,by2+bh-4,bw,4);
+  ctx.strokeStyle='#2a5d10'; ctx.lineWidth=1.5; ctx.strokeRect(bx,by2,bw,bh);
+  ctx.fillStyle='#fff'; ctx.font='bold 16px Arial Black, sans-serif';
+  ctx.strokeStyle='#2a5d10'; ctx.lineWidth=2;
+  ctx.strokeText('PLAY AGAIN', LW/2, by2+bh/2+1);
+  ctx.fillText('PLAY AGAIN', LW/2, by2+bh/2+1);
+}
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+const BIRDX = LW*0.3;
+let raf=null, lastTs=null;
+
+function loop(ts){
+  raf=requestAnimationFrame(loop);
+  // fixed-step physics at 60fps equivalents
+  if(!lastTs){ lastTs=ts; }
+  const elapsed=ts-lastTs; lastTs=ts;
+  const steps=Math.round(elapsed/16.67);
+  const dt=Math.min(steps,3); // max 3 steps to avoid spiral of death
+
+  for(let s=0;s<dt;s++) tick();
+  render();
+}
+
+function tick(){
+  if(state==='playing'){
+    // physics
+    vy+=GRAVITY; if(vy>10) vy=10;
+    birdY+=vy;
+
+    // wing animation
+    wingTimer++;
+    if(wingTimer>8){ wingTimer=0; wingFrame=(wingFrame+1)%3; }
+
+    // scroll
+    groundX+=PIPE_SPEED;
+    bgX+=PIPE_SPEED;
+
+    // pipe spawning (distance-based)
+    pipes.forEach(p=>p.x-=PIPE_SPEED);
+    pipes=pipes.filter(p=>p.x>-PIPE_W);
+    nextPipeX-=PIPE_SPEED;
+    if(nextPipeX<=LW-PIPE_W){
+      const playH=GROUND_Y, minT=playH*0.2, maxT=playH-GAP-playH*0.2;
+      pipes.push({x:nextPipeX+PIPE_DIST, topH:minT+Math.random()*(maxT-minT), scored:false});
+      nextPipeX=nextPipeX+PIPE_DIST;
+    }
+
+    // score
+    pipes.forEach(p=>{
+      if(!p.scored && p.x<BIRDX){ p.scored=true; score++; sfxScore(); }
+    });
+
+    // collision
+    const hitGround = birdY+14 >= GROUND_Y;
+    const hitCeil   = birdY-14 <= 0;
+    const hitPipe   = pipes.some(collides);
+    if(hitGround||hitCeil||hitPipe){
+      if(hitGround){ birdY=GROUND_Y-14; vy=0; }
+      sfxHit();
+      setTimeout(sfxDie, 300);
+      state='dying'; flashFrames=6; deadFrames=80;
+      if(score>best){ best=score; localStorage.setItem('fb_bird_best',String(best)); }
+    }
+
+  } else if(state==='dying'){
+    if(flashFrames>0){ flashFrames--; }
+    deadFrames--;
+    vy+=GRAVITY; if(vy>10) vy=10;
+    birdY+=vy;
+    birdY=Math.min(birdY,GROUND_Y-14);
+    if(deadFrames<=0) state='dead';
+
+  } else if(state==='title' || state==='getready'){
+    // gentle hover
+    birdY = LH*0.45 + Math.sin(Date.now()*0.004)*8;
+    vy=0;
+    wingTimer++;
+    if(wingTimer>10){ wingTimer=0; wingFrame=(wingFrame+1)%3; }
+    if(state==='playing') { groundX+=PIPE_SPEED; bgX+=PIPE_SPEED; }
+  }
+}
+
+function render(){
+  ctx.clearRect(0,0,LW,LH);
+
+  drawBg();
+  pipes.forEach(p=>drawPipe(p.x, p.topH));
+  drawGround();
+
+  // bird tilt angle
+  let angle=0;
+  if(state==='playing'||state==='dying'){
+    angle = Math.max(-0.4, Math.min(Math.PI*0.45, vy*0.08));
+  }
+
+  drawMonkey(BIRDX, birdY, angle, wingFrame);
+
+  // flash on hit
+  if(flashFrames>0 && flashFrames%2===0){
+    ctx.fillStyle='rgba(255,255,255,0.6)';
+    ctx.fillRect(0,0,LW,LH);
+  }
+
+  // score during play
+  if(state==='playing'){
+    drawNumber(score, LW/2, 30, 5, '#fff', 'rgba(0,0,0,0.35)');
+  }
+
+  // overlays
+  if(state==='title')    drawTitle();
+  if(state==='getready') drawGetReady();
+  if(state==='dead')     drawGameOver();
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function onTap(e){
+  if(e&&e.cancelable) e.preventDefault();
+  unlockAudio(); // silent buffer unlock on every tap until confirmed unlocked
+
+  if(state==='title'){
+    state='getready';
+    birdY=LH*0.45; vy=0;
+    return;
+  }
+  if(state==='getready'){
+    state='playing';
+    pipes=[];
+    nextPipeX=LW+PIPE_W*2;
+    score=0;
+    groundX=0; bgX=0;
+    // first flap
+    vy=FLAP_VEL;
+    sfxFlap();
+    return;
+  }
+  if(state==='playing'){
+    vy=FLAP_VEL;
+    sfxFlap();
+    return;
+  }
+  if(state==='dead'){
+    reset();
+    state='getready';
+  }
+}
+
+canvas.addEventListener('touchstart', onTap, {passive:false});
+canvas.addEventListener('mousedown',  onTap);
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+raf=requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
